@@ -27,15 +27,19 @@ ScpiClient::ScpiClient(QObject *parent)
     connect(&m_resyncTimer, &QTimer::timeout, this, [this] {
         if (!m_resync || !m_port.isOpen())
             return;
-        // Gone from the port list, silent past the longest firmware wait, or 5 probes
+        // Gone from the port list, silent past the longest firmware wait, or 10 probes
         // answered without the marker. Silent probes don't count: FRAM?/ENV? in RUN hold the
         // reply (and the probes behind it) for up to 201 s.
-        const bool answered = m_lastRx.elapsed() < m_resyncTimer.interval();
+        // Traffic AFTER this probe went out, not merely a noisy link: m_lastRx more
+        // recent than m_probeClock. Comparing against the tick interval instead counted a
+        // draining backlog as an answer, so a live link was torn down after 5 ticks.
+        const bool answered = m_probeClock.isValid() && m_lastRx.isValid()
+                              && m_lastRx.elapsed() < m_probeClock.elapsed();
         if (writesFailing()) {
             linkLost(tr("writes keep failing"));
             return;
         }
-        if (!portListed() || m_lastRx.elapsed() > kSilentMs || (answered && ++m_resyncSilent >= 5)) {
+        if (!portListed() || m_lastRx.elapsed() > kSilentMs || (answered && ++m_resyncSilent >= 10)) {
             linkLost(tr("no answer from the meter"));
             return;
         }
@@ -131,7 +135,10 @@ void ScpiClient::onError(QSerialPort::SerialPortError error)
     if (!m_port.isOpen())
         return; // open() failures are reported by openPort() itself
     // A device that went away can report other errors instead of ResourceError: then it
-    // is also gone from the port list. Errors on a listed port are logged, at most 3 a second.
+    // is also gone from the port list. The converse does not hold -- ResourceError is also
+    // raised for a transient, driver-cancelled read -- so the port list, not the error
+    // code, decides whether the device is gone. Errors on a listed port are logged, at
+    // most 3 a second.
     if (!m_errorClock.isValid() || m_errorClock.elapsed() > 1000) {
         m_errorClock.start();
         m_errorBurst = 0;
@@ -144,10 +151,43 @@ void ScpiClient::onError(QSerialPort::SerialPortError error)
         writeFailed(); // write() itself rarely fails: the OS reports it here
         return;
     }
+    // Windows raises ERROR_OPERATION_ABORTED (995) on a pending read when the serial
+    // driver cancels it: a transient, not a lost device. Qt reports it as ResourceError,
+    // the same code a vanished device gives, so ResourceError on its own must not close a
+    // link whose port is still listed. (Measured on a ZT703S-class meter: 32 teardowns in
+    // 3 min of scope capture on a COM port that never left the port list and raised no
+    // PnP event.) The handle is still valid, so re-arm and resync -- bytes were lost
+    // mid-reply -- and only give up when the aborts keep coming.
+    if (error == QSerialPort::ResourceError && portListed()) {
+        if (!m_abortClock.isValid() || m_abortClock.elapsed() > 10000) {
+            m_abortClock.start();
+            m_aborts = 0;
+        }
+        if (++m_aborts > 10) {
+            linkLost(tr("the port keeps aborting reads"));
+            return;
+        }
+        readAborted();
+        return;
+    }
     // The port list is slow: read it on a burst's first error and on its 10th.
     if (error == QSerialPort::ResourceError
         || ((m_errorBurst == 1 || m_errorBurst == 10) && !portListed()))
         linkLost(m_port.errorString());
+}
+
+// Deferred: this runs inside errorOccurred, where touching the port can re-enter the
+// handler. The resync is skipped if one is already running or the link went down meanwhile.
+void ScpiClient::readAborted()
+{
+    m_port.clearError();
+    QTimer::singleShot(0, this, [this, gen = m_openGen] {
+        if (gen != m_openGen || !m_port.isOpen() || m_losing || m_resync)
+            return;
+        const QString cmd =
+                m_inflight.empty() ? QStringLiteral("(idle)") : m_inflight.front().cmd;
+        desyncResync(cmd, "driver aborted the read");
+    });
 }
 
 void ScpiClient::writeFailed()
@@ -537,14 +577,17 @@ void ScpiClient::startResync()
         return; // nothing after the leave's OFF: the port closes anyway
     m_resync = true;
     m_resyncSilent = 0;
+    // One token per resync, rotated here and not per probe: a re-probe used to change the
+    // token, so an answer that arrived behind a backlog could never match and the resync
+    // could not converge while traffic was flowing.
+    m_resyncTok = m_resyncTok >= 254 ? 171 : m_resyncTok + 1;
+    m_resyncHits = 0;
     emit traffic(QStringLiteral(". resync: holding the queues until the link is clean"));
     sendResyncProbe();
 }
 
 void ScpiClient::sendResyncProbe()
 {
-    m_resyncTok = m_resyncTok >= 254 ? 171 : m_resyncTok + 1;
-    m_resyncHits = 0;
     m_probeClock.start();
     const QByteArray probe = QStringLiteral("*ESE %1\n*ESE?\n*ESE?\n")
                                  .arg(m_resyncTok)

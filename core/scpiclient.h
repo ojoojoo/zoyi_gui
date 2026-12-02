@@ -117,6 +117,9 @@ private:
     void linkLost(const QString &why); // close and report: auto-reconnect takes over
     bool portListed() const; // the open port is still in the system's port list
     void writeFailed();      // a write failed: close once failures last 5 s or the port is gone
+    // A pending read the driver cancelled (Windows ERROR_OPERATION_ABORTED) on a port that
+    // is still listed: re-arm and resync instead of dropping a live link.
+    void readAborted();
     bool writesFailing() const; // 3 failures over 5 s, no bytes moved
     void alive();               // bytes written or read: clears the failures
     // A quiet (pump) query answered NAN: the meter queued an error for it
@@ -138,6 +141,8 @@ private:
     QElapsedTimer m_probeClock; // since the last resync probe was written
     QElapsedTimer m_errorClock; // port errors logged within the last second
     int m_errorBurst = 0;
+    QElapsedTimer m_abortClock; // since the first of m_aborts
+    int m_aborts = 0;           // driver-cancelled reads inside the last 10 s
     QElapsedTimer m_lastRx;     // since the last byte from the meter
     unsigned m_openGen = 0;     // links opened: a delayed close targets its own
     QElapsedTimer m_writeFailClock; // since the first of m_writeFails
